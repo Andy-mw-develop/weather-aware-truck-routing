@@ -97,6 +97,52 @@ def sample_checkpoints(
     return checkpoints
 
 
+def simplify(points: list[Point], tolerance_miles: float) -> list[Point]:
+    """
+    Douglas-Peucker line simplification (for drawing only).
+
+    Keep the first and last point. Find the point farthest from the straight
+    line between them; if it is farther than `tolerance_miles`, it matters for
+    the shape: keep it and repeat on both halves. Otherwise drop everything in
+    between. A 10,000-point highway route becomes ~1,000 points that look the
+    same on screen. Iterative (explicit stack) to avoid Python's recursion limit.
+    """
+    if len(points) < 3:
+        return list(points)
+
+    # Project to a flat x/y plane in miles (good enough for short distances).
+    cos_lat = math.cos(math.radians(points[0][0]))
+    miles_per_degree = 69.17
+    xy = [(lon * cos_lat * miles_per_degree, lat * miles_per_degree) for lat, lon in points]
+
+    keep = [False] * len(points)
+    keep[0] = keep[-1] = True
+    stack = [(0, len(points) - 1)]
+    while stack:
+        start, end = stack.pop()
+        farthest, max_dist = None, tolerance_miles
+        for i in range(start + 1, end):
+            d = _distance_to_segment(xy[i], xy[start], xy[end])
+            if d > max_dist:
+                farthest, max_dist = i, d
+        if farthest is not None:
+            keep[farthest] = True
+            stack.append((start, farthest))
+            stack.append((farthest, end))
+    return [p for p, k in zip(points, keep) if k]
+
+
+def _distance_to_segment(p, a, b) -> float:
+    """Distance from point p to segment a-b, all in flat x/y miles."""
+    ax, ay = a
+    dx, dy = b[0] - ax, b[1] - ay
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return math.hypot(p[0] - ax, p[1] - ay)
+    t = max(0.0, min(1.0, ((p[0] - ax) * dx + (p[1] - ay) * dy) / length_sq))
+    return math.hypot(p[0] - (ax + t * dx), p[1] - (ay + t * dy))
+
+
 def detour_via_point(origin: Point, destination: Point, offset_fraction: float) -> Point:
     """
     A point to the side of the straight line origin -> destination.

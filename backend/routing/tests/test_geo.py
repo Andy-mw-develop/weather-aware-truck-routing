@@ -6,6 +6,7 @@ from routing.services.geo import (
     detour_via_point,
     haversine_miles,
     sample_checkpoints,
+    simplify,
 )
 
 # Two points on the equator, 1 degree of longitude apart (~69.1 miles).
@@ -61,6 +62,16 @@ class SampleCheckpointsTests(SimpleTestCase):
         miles = [cp["mile"] for cp in cps]
         self.assertEqual(miles[-1], 69.1)
         self.assertEqual(len(miles), len(set(miles)))
+
+
+class SimplifyTests(SimpleTestCase):
+    def test_straight_line_keeps_only_the_ends(self):
+        line = [(0.0, i / 100) for i in range(101)]
+        self.assertEqual(simplify(line, 0.01), [line[0], line[-1]])
+
+    def test_keeps_a_real_corner(self):
+        corner = [(0.0, 0.0), (0.0, 0.5), (0.0, 1.0), (0.5, 1.0), (1.0, 1.0)]
+        self.assertEqual(simplify(corner, 0.1), [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0)])
 
 
 class DetourTests(SimpleTestCase):

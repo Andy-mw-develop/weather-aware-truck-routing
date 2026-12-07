@@ -60,6 +60,8 @@ REST_FRAMEWORK = {
 
 # --- CORS: which frontends may call this API ---------------------------------
 CORS_ALLOWED_ORIGINS = env_list("CORS_ALLOWED_ORIGINS", "http://localhost:5173")
+if DEBUG:  # local development: any localhost port (Vite may pick 5174, 5175...)
+    CORS_ALLOWED_ORIGIN_REGEXES = [r"^http://(localhost|127\.0\.0\.1):\d+$"]
 
 # --- i18n / time ------------------------------------------------------------
 LANGUAGE_CODE = "en-us"

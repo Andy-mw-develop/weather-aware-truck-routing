@@ -6,33 +6,49 @@ the public OpenRouteService API only returns alternative routes for trips
 shorter than 100 km. Truck trips are usually much longer, so we build the
 alternatives ourselves:
 
-  1. Ask for the best route (and native alternatives when the trip is short).
-  2. While we have fewer than 3 routes, ask for origin -> VIA -> destination,
-     where VIA is a point pushed to the left/right of the straight line.
-     This forces the engine onto a different corridor.
-  3. Drop routes that overlap too much with one we already have, or that are
+  1. Ask for the best route (and native alternatives when the engine gives them)
+     AND, at the same time, for several origin -> VIA -> destination routes,
+     where VIA is a point pushed to the left/right of the straight line. This
+     forces the engine onto a different corridor. All 7 requests run in
+     parallel: waiting for the first answer before sending the detours would
+     add ~2 s, and long truck trips almost always need the detours anyway.
+  2. Greedy pick: sort all candidates by duration and keep each one that
+     does not overlap too much with the routes already kept, and is not
      unreasonably slow compared with the fastest one.
+
+The result is cached for 1 hour (same origin, destination and load).
 
 Providers:
   - OpenRouteService `driving-hgv` (heavy goods vehicle) when ORS_API_KEY is set.
   - Public OSRM demo server (car profile, no key) as a development fallback.
 """
 
+import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import requests
 from django.conf import settings
+from django.core.cache import cache
 
 from .geo import METERS_PER_MILE, Point, build_cumulative_seconds, detour_via_point, haversine_miles
 
+logger = logging.getLogger(__name__)
+
 ROUTES_WANTED = 3
-DETOUR_OFFSETS = [0.15, -0.15, 0.30, -0.30]  # sideways offset, fraction of trip length
-MAX_SLOWDOWN = 1.6  # an alternative may take at most 60% longer than the fastest
+DETOUR_OFFSETS = [0.15, -0.15, 0.30, -0.30, 0.50, -0.50]  # sideways, fraction of trip length
+MAX_SLOWDOWN = 2.0  # an alternative may take at most twice as long as the fastest
 OVERLAP_RADIUS_MILES = 0.5
 MAX_OVERLAP = 0.85  # >85% of a route close to another route = "the same route"
 ORS_NATIVE_ALTERNATIVES_MAX_MILES = 55  # straight-line; road distance must stay <100 km
 EMPTY_TRUCK_WEIGHT_LB = 35_000  # typical tractor + trailer tare weight
 LB_PER_TONNE = 2204.62
+ROUTE_CACHE_SECONDS = 60 * 60  # roads don't change; weather has its own, shorter cache
+NO_ROAD_MESSAGE = (
+    "No road route connects these locations (for example, across an ocean or the "
+    "Darién Gap between Panama and Colombia). Try two places reachable by road."
+)
+ORS_ROUTE_NOT_FOUND = 2009  # ORS error code: "route could not be found"
 
 
 class RoutingError(Exception):
@@ -48,37 +64,59 @@ class Route:
 
 
 def get_routes(origin: Point, destination: Point, load_weight_lb: float) -> list[Route]:
-    """Return up to 3 distinct routes, fastest first."""
+    """Return up to 3 distinct routes, fastest first (cached for 1 hour)."""
     provider = _OrsProvider(load_weight_lb) if settings.ORS_API_KEY else _OsrmProvider()
+    key = "routes:{}:{:.4f},{:.4f}:{:.4f},{:.4f}:{}".format(
+        type(provider).__name__, *origin, *destination, round(load_weight_lb, -3)
+    )
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
 
-    try:
-        routes = provider.fetch([origin, destination], alternatives=True)
-    except requests.RequestException as exc:
-        raise RoutingError(f"Routing service error: {exc}") from exc
-    if not routes:
-        raise RoutingError("No route found between these locations.")
+    # Request 0 is the direct route; the rest are detours. All run in parallel
+    # (network waiting, not CPU work, so threads are the right tool).
+    requests_to_send = [([origin, destination], True)] + [
+        ([origin, detour_via_point(origin, destination, offset), destination], False)
+        for offset in DETOUR_OFFSETS
+    ]
 
-    for offset in DETOUR_OFFSETS:
-        if len(routes) >= ROUTES_WANTED:
-            break
-        via = detour_via_point(origin, destination, offset)
+    def fetch(args):
+        waypoints, alternatives = args
         try:
-            candidates = provider.fetch([origin, via, destination], alternatives=False)
-        except requests.RequestException:
-            continue  # a failed detour is not fatal; try the next offset
-        for candidate in candidates:
-            if _is_acceptable(candidate, routes):
-                routes.append(candidate)
+            return provider.fetch(waypoints, alternatives), None
+        except requests.RequestException as exc:
+            return [], exc
 
-    routes.sort(key=lambda r: r.duration_seconds)
-    return routes[:ROUTES_WANTED]
+    with ThreadPoolExecutor(max_workers=len(requests_to_send)) as pool:
+        results = list(pool.map(fetch, requests_to_send))
+
+    direct_routes, direct_error = results[0]
+    if direct_error is not None:  # a failed detour is fine, a failed direct route is not
+        logger.warning("Routing request failed: %s", direct_error)
+        if getattr(direct_error.response, "status_code", None) == 429:
+            raise RoutingError("The routing service is busy. Please try again in a minute.") from direct_error
+        raise RoutingError("The routing service is not responding right now. Please try again.") from direct_error
+    if not direct_routes:  # the service answered fine, but no road connects the places
+        raise RoutingError(NO_ROAD_MESSAGE)
+
+    routes = _pick_distinct([route for found, _ in results for route in found])
+    cache.set(key, routes, ROUTE_CACHE_SECONDS)
+    return routes
 
 
-def _is_acceptable(candidate: Route, existing: list[Route]) -> bool:
-    fastest = min(r.duration_seconds for r in existing)
-    if candidate.duration_seconds > fastest * MAX_SLOWDOWN:
-        return False
-    return all(_overlap(candidate, other) < MAX_OVERLAP for other in existing)
+def _pick_distinct(candidates: list[Route]) -> list[Route]:
+    """Greedy: fastest first, skip routes too slow or too similar to a kept one."""
+    ordered = sorted(candidates, key=lambda r: r.duration_seconds)
+    fastest = ordered[0].duration_seconds
+    kept: list[Route] = []
+    for candidate in ordered:
+        if len(kept) == ROUTES_WANTED:
+            break
+        if candidate.duration_seconds > fastest * MAX_SLOWDOWN:
+            break  # sorted, so every remaining one is slower too
+        if all(_overlap(candidate, other) < MAX_OVERLAP for other in kept):
+            kept.append(candidate)
+    return kept
 
 
 def _overlap(a: Route, b: Route) -> float:
@@ -91,6 +129,17 @@ def _overlap(a: Route, b: Route) -> float:
         if any(haversine_miles(p, q) < OVERLAP_RADIUS_MILES for q in sample_b)
     )
     return close / len(sample_a)
+
+
+def _error_body(response) -> dict:
+    """JSON body of a failed response ({} if it succeeded or isn't JSON)."""
+    if response.ok:
+        return {}
+    try:
+        body = response.json()
+    except ValueError:
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 class _OrsProvider:
@@ -122,6 +171,9 @@ class _OrsProvider:
             headers={"Authorization": settings.ORS_API_KEY},
             timeout=settings.HTTP_TIMEOUT_SECONDS,
         )
+        error = _error_body(response).get("error")  # a dict, or a plain string for auth errors
+        if isinstance(error, dict) and error.get("code") == ORS_ROUTE_NOT_FOUND:
+            return []  # a valid answer: no road route exists
         response.raise_for_status()
         return [self._parse(feature) for feature in response.json()["features"]]
 
@@ -158,6 +210,8 @@ class _OsrmProvider:
             headers={"User-Agent": "weather-aware-truck-routing-demo/1.0"},
             timeout=settings.HTTP_TIMEOUT_SECONDS,
         )
+        if _error_body(response).get("code") == "NoRoute":
+            return []  # a valid answer: no road route exists (HTTP 400 in OSRM)
         response.raise_for_status()
         return [self._parse(route) for route in response.json().get("routes", [])]
 

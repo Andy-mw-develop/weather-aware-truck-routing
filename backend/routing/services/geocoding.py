@@ -6,13 +6,19 @@ Geocoding: turn a place name ("Dallas, TX") into (lat, lon).
 - A raw "lat,lon" string is accepted directly (handy for tests and map clicks).
 """
 
+import hashlib
+import logging
 import re
 
 import requests
 from django.conf import settings
+from django.core.cache import cache
 
 from .geo import Point
 
+logger = logging.getLogger(__name__)
+
+CACHE_SECONDS = 24 * 60 * 60
 COORDS_PATTERN = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 USER_AGENT = "weather-aware-truck-routing-demo/1.0"
 
@@ -28,16 +34,24 @@ def geocode(query: str) -> dict:
         lat, lon = float(match.group(1)), float(match.group(2))
         return {"name": query.strip(), "lat": lat, "lon": lon}
 
+    # Hash the text: cache keys must not contain spaces or special characters.
+    cache_key = "geocode:" + hashlib.sha1(query.strip().lower().encode()).hexdigest()
+    cached = cache.get(cache_key)
+    if cached is not None:
+        return cached
+
     try:
         if settings.ORS_API_KEY:
             result = _geocode_ors(query)
         else:
             result = _geocode_nominatim(query)
     except requests.RequestException as exc:
-        raise GeocodingError(f"Geocoding service error: {exc}") from exc
+        logger.warning("Geocoding request failed: %s", exc)
+        raise GeocodingError("Could not look up that place right now. Please try again.") from exc
 
     if result is None:
         raise GeocodingError(f"Location not found: '{query}'")
+    cache.set(cache_key, result, CACHE_SECONDS)  # cities don't move
     return result
 
 

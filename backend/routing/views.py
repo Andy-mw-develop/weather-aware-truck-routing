@@ -1,13 +1,12 @@
-from datetime import timedelta
-
 from rest_framework import status
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from .serializers import RouteRequestSerializer
-from .services.geo import sample_checkpoints
-from .services.geocoding import GeocodingError, as_point, geocode
-from .services.routing_provider import RoutingError, get_routes
+from .services.geocoding import GeocodingError
+from .services.routing_provider import RoutingError
+from .services.trip_planner import plan_trip
+from .services.weather import WeatherError
 
 
 class HealthView(APIView):
@@ -22,7 +21,8 @@ class RoutesView(APIView):
     POST /api/routes/
 
     Input:  origin, destination, departure_time, load_weight_lb, interval_miles
-    Output: up to 3 routes, each with its geometry and checkpoints with ETAs.
+    Output: 3 routes with checkpoints (ETA, weather, risk), route summaries,
+            the recommended route and the 0-48 h corridor heatmap.
     """
 
     def post(self, request):
@@ -31,46 +31,15 @@ class RoutesView(APIView):
         data = serializer.validated_data
 
         try:
-            origin = geocode(data["origin"])
-            destination = geocode(data["destination"])
-            routes = get_routes(as_point(origin), as_point(destination), data["load_weight_lb"])
+            result = plan_trip(
+                origin_query=data["origin"],
+                destination_query=data["destination"],
+                departure=data["departure_time"],
+                load_lb=data["load_weight_lb"],
+                interval_miles=data["interval_miles"],
+            )
         except GeocodingError as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_400_BAD_REQUEST)
-        except RoutingError as exc:
+        except (RoutingError, WeatherError) as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_502_BAD_GATEWAY)
-
-        departure = data["departure_time"]
-        return Response(
-            {
-                "origin": origin,
-                "destination": destination,
-                "departure_time": departure,
-                "load_weight_lb": data["load_weight_lb"],
-                "interval_miles": data["interval_miles"],
-                "routes": [
-                    _serialize_route(index, route, departure, data["interval_miles"])
-                    for index, route in enumerate(routes)
-                ],
-            }
-        )
-
-
-def _serialize_route(index, route, departure, interval_miles) -> dict:
-    checkpoints = sample_checkpoints(route.points, route.cum_seconds, interval_miles)
-    return {
-        "id": index,
-        "distance_miles": round(route.distance_miles, 1),
-        "duration_hours": round(route.duration_seconds / 3600, 2),
-        "arrival_time": departure + timedelta(seconds=route.duration_seconds),
-        # 5 decimals ~= 1 m precision; keeps the JSON small.
-        "geometry": [[round(lat, 5), round(lon, 5)] for lat, lon in route.points],
-        "checkpoints": [
-            {
-                "mile": cp["mile"],
-                "lat": round(cp["lat"], 5),
-                "lon": round(cp["lon"], 5),
-                "eta": departure + timedelta(seconds=cp["seconds_from_start"]),
-            }
-            for cp in checkpoints
-        ],
-    }
+        return Response(result)
